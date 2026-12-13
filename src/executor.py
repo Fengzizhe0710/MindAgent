@@ -1,13 +1,20 @@
-"""执行后端：run_shell 的可插拔执行环境（本地 / OS 沙箱 / Docker）。
+"""执行后端：run_shell 的可插拔执行环境（srt 沙箱 / Docker / 本地）。
 
 设计：
 - 统一接口 run(command, timeout, cwd) -> ExecResult，stdout+stderr 合并、返回码不丢；
-- MIND_SANDBOX=none|os|docker（默认 os）。os 模式按平台选 seatbelt（macOS）/
-  bubblewrap（Linux）；Windows 无 OS 沙箱等价物，诚实降级为 Local + 警告；
-- 沙箱语义：cwd 与记忆/计划/临时目录可写，其余只读；网络放行（调研需要）；
+- MIND_SANDBOX=srt|docker|none（默认 srt）。srt 是 Anthropic Sandbox Runtime
+  （https://github.com/anthropics/sandbox-runtime，`npm i -g @anthropic-ai/sandbox-runtime`）：
+  macOS 用 sandbox-exec、Linux 用 bubblewrap 做 OS 级隔离，网络走宿主机侧代理
+  按域名白名单放行。旧值 "os" 保留为 srt 的别名（向后兼容）；
+- 沙箱语义与 srt 的能力对齐：
+  * 写：默认全拒，只放行 cwd / 记忆 / 计划 / 临时目录（allowWrite 白名单）；
+  * 读：默认放行，凭证目录（~/.ssh、~/.aws、~/.gnupg）显式拒绝（denyRead）；
+  * 网络：默认按域名白名单放行（MIND_SANDBOX_NETWORK=off 则完全断网）；
 - 任何后端不可用都降级到 Local 并一次性警告——不假装有隔离。
 """
 
+import hashlib
+import json
 import os
 import platform
 import shutil
@@ -18,6 +25,7 @@ from dataclasses import dataclass
 from . import config
 
 _WARNED: set[str] = set()
+_SETTINGS_FILES: dict[str, str] = {}  # 内容哈希 → settings 文件路径（进程内复用，避免每次重写）
 
 
 def _warn_once(kind: str, message: str) -> None:
@@ -61,43 +69,52 @@ class LocalExecutor:
         return _subprocess_run(command, timeout=timeout, cwd=cwd, shell=True)
 
 
-class SeatbeltExecutor:
-    """macOS seatbelt（sandbox-exec）：默认只读，cwd/记忆/计划/临时目录可写。"""
+class SrtExecutor:
+    """Anthropic Sandbox Runtime：OS 级文件系统隔离 + 代理级网络白名单。
 
-    def _profile(self, cwd: str) -> str:
-        roots = _writable_roots(cwd)
-        allows = "\n".join(f'(allow file-write* (subpath "{r}"))' for r in roots)
-        return f"""(version 1)
-(deny default)
-(allow file-read*)
-(allow process-exec)
-(allow process-fork)
-(allow network*)
-(allow file-write* (literal "/dev/null") (literal "/dev/tty"))
-{allows}
-"""
+    每次执行生成一份 srt settings（写白名单/读黑名单/域名白名单），
+    用 `srt --settings <file> -c <command>` 跑子进程；settings 按内容哈希缓存复用。
+    """
+
+    def settings(self, cwd: str) -> dict:
+        """构造 srt 配置：写白名单、凭证目录读黑名单、域名白名单。"""
+        allowed = [] if config.SANDBOX_NETWORK == "off" else _domain_list(config.SANDBOX_ALLOW_DOMAINS)
+        return {
+            "network": {
+                "allowedDomains": allowed,
+                "deniedDomains": [],
+            },
+            "filesystem": {
+                "denyRead": _path_list(config.SANDBOX_DENY_READ),
+                "allowRead": [],
+                "allowWrite": _writable_roots(cwd),
+                "denyWrite": [],
+            },
+        }
+
+    def _settings_path(self, cwd: str) -> str:
+        """把配置写到临时文件（0600），同内容只写一次。"""
+        payload = json.dumps(self.settings(cwd), sort_keys=True)
+        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
+        path = _SETTINGS_FILES.get(digest)
+        if path and os.path.exists(path):
+            return path
+        directory = tempfile.mkdtemp(prefix="mindagent-srt-")
+        path = os.path.join(directory, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.chmod(directory, 0o700)
+        os.chmod(path, 0o600)
+        _SETTINGS_FILES[digest] = path
+        return path
 
     def run(self, command: str, *, timeout: float, cwd: str) -> ExecResult:
-        with tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False) as f:
-            f.write(self._profile(cwd))
-            profile_path = f.name
-        try:
-            return _subprocess_run(
-                ["sandbox-exec", "-f", profile_path, "sh", "-c", command], timeout=timeout, cwd=cwd
-            )
-        finally:
-            os.unlink(profile_path)
-
-
-class BubblewrapExecutor:
-    """Linux bubblewrap：根只读绑定，cwd/记忆/计划目录可写覆盖，/tmp 独立 tmpfs。"""
-
-    def run(self, command: str, *, timeout: float, cwd: str) -> ExecResult:
-        argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-        for root in _writable_roots(cwd):
-            argv += ["--bind", root, root]
-        argv += ["--", "sh", "-c", command]
-        return _subprocess_run(argv, timeout=timeout, cwd=cwd)
+        # -c 直接按 shell 语义执行命令串（等同 sh -c），不做参数转义
+        return _subprocess_run(
+            ["srt", "--settings", self._settings_path(cwd), "-c", command],
+            timeout=timeout,
+            cwd=cwd,
+        )
 
 
 class DockerExecutor:
@@ -116,10 +133,13 @@ class DockerExecutor:
 
 
 def _writable_roots(cwd: str) -> list[str]:
-    """沙箱内可写的目录：cwd、项目记忆目录、计划目录、系统临时目录。"""
+    """沙箱内可写的目录：cwd、项目记忆目录、计划目录、系统临时目录（去重保序）。
+
+    srt 允许白名单里出现尚未创建的路径（如还没建过的 plans 目录），
+    所以这里不做存在性过滤——语义与旧 seatbelt 实现保持一致。"""
     from . import memory
 
-    roots = [
+    candidates = [
         os.path.abspath(cwd),
         memory.memory_dir(cwd),
         os.path.abspath(os.path.join(config.SESSIONS_ROOT, "..", "plans")),
@@ -127,14 +147,43 @@ def _writable_roots(cwd: str) -> list[str]:
         "/tmp",  # 通用临时目录（macOS 上 TMPDIR 是 /var/folders/...，不等于 /tmp）
     ]
     if platform.system() == "Darwin":
-        roots.append("/private/tmp")  # /tmp 是指向 /private/tmp 的符号链接，seatbelt 按真实路径匹配
+        candidates.append("/private/tmp")  # /tmp 是指向 /private/tmp 的符号链接
+    roots: list[str] = []
+    for path in candidates:
+        if path not in roots:
+            roots.append(path)
     return roots
 
 
-def get_executor() -> LocalExecutor | SeatbeltExecutor | BubblewrapExecutor | DockerExecutor:
-    """按 MIND_SANDBOX 与平台选择执行后端；不可用则降级 Local + 一次性警告。"""
+def _split_env(value: str) -> list[str]:
+    return [item.strip() for item in str(value).split(",") if item.strip()]
+
+
+def _domain_list(value: str) -> list[str]:
+    """域名白名单：srt 拒绝 "*" 这类过宽模式，只接受具体域名/子域通配（*.example.com）。"""
+    domains = _split_env(value)
+    kept = []
+    for domain in domains:
+        if domain in ("*", "*.", "."):
+            _warn_once("network", 'srt 不支持全放行（"*"）；该条目已忽略，请写具体域名')
+            continue
+        kept.append(domain)
+    return kept
+
+
+def _path_list(value: str) -> list[str]:
+    """路径列表：展开 ~ 并丢掉不存在的条目（srt 对不存在的写/读路径会报警）。"""
+    paths = []
+    for item in _split_env(value):
+        path = os.path.expanduser(item)
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def get_executor() -> LocalExecutor | SrtExecutor | DockerExecutor:
+    """按 MIND_SANDBOX 选择执行后端；不可用则降级 Local + 一次性警告。"""
     mode = config.SANDBOX
-    system = platform.system()
     if mode == "none":
         return LocalExecutor()
     if mode == "docker":
@@ -142,15 +191,13 @@ def get_executor() -> LocalExecutor | SeatbeltExecutor | BubblewrapExecutor | Do
             return DockerExecutor()
         _warn_once("docker", "未检测到 docker，回退到本地执行（无容器隔离）")
         return LocalExecutor()
-    if mode == "os":
-        if system == "Darwin" and shutil.which("sandbox-exec"):
-            return SeatbeltExecutor()
-        if system == "Linux" and shutil.which("bwrap"):
-            return BubblewrapExecutor()
-        if system == "Windows":
-            _warn_once("os", "Windows 无 OS 级沙箱（seatbelt/bwrap 等价物），仅启用 cwd 写白名单")
-        else:
-            _warn_once("os", f"当前平台（{system}）沙箱后端不可用，回退到本地执行")
+    if mode in ("srt", "os"):  # "os" 是旧配置值，等价于 srt
+        if shutil.which("srt"):
+            return SrtExecutor()
+        _warn_once(
+            "srt",
+            "未检测到 srt（npm i -g @anthropic-ai/sandbox-runtime），回退到本地执行（无 OS 级隔离）",
+        )
         return LocalExecutor()
     _warn_once("mode", f"未知 MIND_SANDBOX={mode}，按本地执行")
     return LocalExecutor()

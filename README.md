@@ -19,7 +19,7 @@ _ReAct 循环 · 双协议适配 · 工具系统 · 上下文压缩 · 文件记
 |---|---|---|
 | 🎓 定位 | 学习 + 二次改造，机制透明 | 开箱即用，黑盒封装 |
 | 📏 规模 | 17 个 Python 模块，~5K 行核心代码 | 数十万行 |
-| 📖 文档 | 10 章机制教程 + 301 个确定性测试 | 产品文档 |
+| 📖 文档 | 10 章机制教程 + 333 个确定性测试 | 产品文档 |
 | 🔧 改造 | 模块边界清晰，改完立刻有测试兜底 | 二次开发门槛高 |
 
 **适合你，如果**：你想真正理解 coding agent 的工作原理（消息格式、ReAct 循环、工具容错、上下文压缩、记忆召回），或者想基于一个边界清晰的小型 Python 代码库做自己的 Agent。
@@ -60,11 +60,11 @@ _ReAct 循环 · 双协议适配 · 工具系统 · 上下文压缩 · 文件记
 | 🗜 上下文管理 | 截断落盘（spill）、snip/microcompact 轻量清理、90% 阈值全量压缩 |
 | 🧾 分层记忆 | notes/wiki/注入索引四层 + dreaming 离线整理（核对/合并/建主题页），确定性召回 + 语义选择双通道 |
 | 🔒 权限系统 | 六种模式、shell 子命令规则、写前 diff 预览 + `reject: 反馈` 重做 |
-| 🐳 沙箱执行 | seatbelt（macOS）/ bubblewrap（Linux）/ Docker，cwd 写白名单，不可用自动降级 |
+| 🐳 沙箱执行 | Anthropic Sandbox Runtime（srt：macOS seatbelt / Linux bubblewrap + 宿主机代理域名白名单）与 Docker；cwd/记忆/计划/临时目录可写，凭证目录禁读，网络按域名白名单，不可用自动降级 |
 | 🧩 子 Agent 与技能 | explore/general/plan 隔离子任务（可并行）、SKILL.md 提示词包 |
 | 🔌 MCP 客户端 | stdio JSON-RPC，双格式分帧，崩溃自动重连 |
 | 🌐 延迟工具加载 | `tool_search` 按需激活 deferred 工具（fetch_url/MCP），不占 schema token；`MIND_DISABLED_TOOLS` 可禁用指定工具 |
-| ✅ 确定性测试 | 301 个 mock model 测试，全模块覆盖，CI 可跑 |
+| ✅ 确定性测试 | 333 个 mock model 测试，全模块覆盖，CI 可跑 |
 
 ---
 
@@ -178,7 +178,7 @@ MindAgent/
 │   ├── skills.py           # 🧩 SKILL.md 提示词包
 │   ├── subagent.py         # 🧩 隔离子 Agent
 │   ├── mcp.py              # 🔌 MCP 客户端
-│   ├── executor.py         # 🐳 执行后端与沙箱（seatbelt/bwrap/Docker）
+│   ├── executor.py         # 🐳 执行后端与沙箱（srt / Docker）
 │   ├── config.py           # ⚙️ 配置中心
 │   ├── ui.py               # 🖥 rich 终端 UI
 │   └── __main__.py         # 🚪 CLI 入口

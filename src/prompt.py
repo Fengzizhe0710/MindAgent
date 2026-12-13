@@ -106,7 +106,7 @@ type: user|feedback|project|reference
 Memory content here.
 ```
 
-Save to: `{memory_dir}/`
+Save to: `{memory_dir}/notes/`
 Filename format: `{{type}}_{{slugified_name}}.md`
 The MEMORY.md index is auto-updated when you write to the memory directory — do NOT update it manually.
 

@@ -4,7 +4,19 @@ __pycache__/
 .env
 .env.harbor
 *.egg-info/
-eval/runs/
-eval/
 .pytest_cache/
 old/
+
+# ── 测评代码整体暂不公开（要放行时注释掉下面这行，细粒度规则已备好）──
+eval/
+
+# ── 本地测评产物（体积大、可重跑，不入库）──
+eval/runs/
+eval/harbor/
+eval/memory/
+eval/report_swe20_2026-12-10.md
+eval/run_swe20.sh
+eval/sample_swe_tasks.py
+eval/swe_bench_sample20.txt
+eval/context/results/replay/
+eval/context/results/compress/

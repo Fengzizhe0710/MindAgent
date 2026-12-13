@@ -1,4 +1,9 @@
-"""OpenAI 翻译适配层：core.message ↔ OpenAI chat.completions 的双向翻译。"""
+"""OpenAI 翻译适配层：core.message ↔ OpenAI chat.completions 的双向翻译。
+
+thinking 模型（DeepSeek 等）要求把上一轮推理内容 `reasoning_content` 原样回传，
+否则带工具调用的第二轮会 400。这里：入站保留成 reasoning 内容块，出站再回传；
+老会话/老日志里没有推理内容时，收到对应 400 自动降级为回传空串重试一次。
+"""
 
 import base64
 import json
@@ -26,6 +31,9 @@ from .message import (
     UsageMetadata,
 )
 
+# 是否对没有推理块的历史消息回传空 reasoning_content（收到 400 后自动打开）
+_ECHO_EMPTY_REASONING = False
+
 
 class ProviderError(Exception):
     """归一化的厂商错误：核心代码只面对它，不见 SDK 异常。
@@ -46,6 +54,19 @@ def _to_provider_error(err: Exception) -> ProviderError:
     # 网络层错误（无状态码）、超时、限流、服务器错误值得重试；4xx 是请求本身的问题，重试无用
     retryable = status is None or status in (408, 429) or status >= 500
     return ProviderError(str(err), status=status, retryable=retryable)
+
+
+def _is_reasoning_echo_error(err: Exception) -> bool:
+    """厂商要求回传 reasoning_content 时给出的 400。"""
+    return "reasoning_content" in str(err).lower()
+
+
+def _echo_empty_reasoning() -> bool:
+    """是否需要给缺推理块的历史 assistant 消息补空 reasoning_content。"""
+    if getattr(config, "ECHO_REASONING", "auto") == "never":
+        return False
+    return _ECHO_EMPTY_REASONING or getattr(config, "ECHO_REASONING", "auto") == "always"
+
 
 _client: OpenAI | None = None
 
@@ -72,7 +93,13 @@ def chat(
 ) -> AIMessage:
     params = _build_params(messages, tools, model, max_tokens, temperature)
     try:
-        res = _get_client().chat.completions.create(**params)
+        try:
+            res = _get_client().chat.completions.create(**params)
+        except Exception as e:
+            recovered = _recover_reasoning_echo(e, messages, tools, model, max_tokens, temperature)
+            if recovered is None:
+                raise
+            res = _get_client().chat.completions.create(**recovered)
     except Exception as e:
         raise _to_provider_error(e) from e
     return _from_openai_completion(res)
@@ -89,20 +116,58 @@ def stream_chat(
     params["stream"] = True
     params["stream_options"] = {"include_usage": True}
     try:
-        for chunk in _get_client().chat.completions.create(**params):
+        try:
+            stream = _get_client().chat.completions.create(**params)
+        except Exception as e:
+            recovered = _recover_reasoning_echo(
+                e, messages, tools, model, max_tokens, temperature, stream=True
+            )
+            if recovered is None:
+                raise
+            stream = _get_client().chat.completions.create(**recovered)
+        for chunk in stream:
             yield _from_openai_chunk(chunk)
     except Exception as e:
         raise _to_provider_error(e) from e
 
 
+def _recover_reasoning_echo(
+    err: Exception,
+    messages: list[BaseMessage],
+    tools: list[dict[str, Any]] | None,
+    model: str | None,
+    max_tokens: int,
+    temperature: float | None,
+    *,
+    stream: bool = False,
+) -> dict[str, Any] | None:
+    """400 要求回传 reasoning_content 时：打开空串回传开关，重建一份参数重试一次。"""
+    global _ECHO_EMPTY_REASONING
+    if not _is_reasoning_echo_error(err) or getattr(config, "ECHO_REASONING", "auto") == "never":
+        return None
+    _ECHO_EMPTY_REASONING = True
+    params = _build_params(messages, tools, model, max_tokens, temperature)
+    if stream:
+        params["stream"] = True
+        params["stream_options"] = {"include_usage": True}
+    return params
+
+
 def merge_chunks(chunks: list[AIMessageChunk]) -> AIMessage:
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     slots: dict[int, dict[str, Any]] = {}
     usage: UsageMetadata | None = None
     response_metadata: dict[str, Any] = {}
     for chunk in chunks:
         if isinstance(chunk.content, str):
             content_parts.append(chunk.content)
+        else:  # 内容块形式（推理增量以 reasoning 块下发）
+            for block in chunk.content:
+                if block["type"] == "text":
+                    content_parts.append(block["text"])
+                elif block["type"] == "reasoning":
+                    reasoning_parts.append(block["reasoning"])
         for tc in chunk.tool_call_chunks:
             slot = slots.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
             if tc.get("id"):
@@ -134,8 +199,15 @@ def merge_chunks(chunks: list[AIMessageChunk]) -> AIMessage:
                     "id": slot["id"],
                 }
             )
+    text = "".join(content_parts)
+    content: str | list[ContentBlock] = text
+    if reasoning_parts:  # 推理块保留在最前面：下一轮要原样回传给厂商
+        blocks: list[ContentBlock] = [{"type": "reasoning", "reasoning": "".join(reasoning_parts)}]
+        if text:
+            blocks.append({"type": "text", "text": text})
+        content = blocks
     return AIMessage(
-        content="".join(content_parts),
+        content=content,
         tool_calls=tool_calls,
         invalid_tool_calls=invalid_tool_calls,
         usage_metadata=usage,
@@ -209,13 +281,15 @@ def _human_to_openai(msg: HumanMessage) -> dict[str, Any]:
 
 def _ai_to_openai(msg: AIMessage) -> dict[str, Any]:
     texts: list[str] = []
+    reasoning_parts: list[str] = []
     refusals: list[str] = []
     for block in msg.content_blocks:
         if block["type"] in ("text", "text-plain"):
             texts.append(block["text"])
         elif block["type"] == "refusal":
             refusals.append(block["refusal"])
-        # reasoning 在 OpenAI chat.completions 无等价物，丢弃
+        elif block["type"] == "reasoning":
+            reasoning_parts.append(block["reasoning"])
 
     tool_calls: list[dict[str, Any]] = [
         {
@@ -242,6 +316,12 @@ def _ai_to_openai(msg: AIMessage) -> dict[str, Any]:
         )
 
     out: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts) or None}
+    reasoning = "".join(reasoning_parts).strip()
+    if reasoning:
+        out["reasoning_content"] = reasoning
+    elif _echo_empty_reasoning():
+        # 老会话没有推理内容：thinking 模式要求字段存在，回传空串
+        out["reasoning_content"] = ""
     if refusals:
         out["refusal"] = "\n".join(refusals)
     if tool_calls:
@@ -347,12 +427,16 @@ def _from_openai_completion(res: ChatCompletion) -> AIMessage:
     choice = res.choices[0]
     msg = choice.message
 
+    reasoning = (getattr(msg, "reasoning_content", None) or "").strip()
     content: str | list[ContentBlock] = msg.content or ""
-    if msg.refusal:
+    if reasoning or msg.refusal:
         blocks: list[ContentBlock] = []
+        if reasoning:
+            blocks.append({"type": "reasoning", "reasoning": reasoning})
         if msg.content:
             blocks.append({"type": "text", "text": msg.content})
-        blocks.append({"type": "refusal", "refusal": msg.refusal})
+        if msg.refusal:
+            blocks.append({"type": "refusal", "refusal": msg.refusal})
         content = blocks
 
     tool_calls: list[ToolCall] = []
@@ -387,7 +471,7 @@ def _from_openai_completion(res: ChatCompletion) -> AIMessage:
 
 
 def _from_openai_chunk(chunk: ChatCompletionChunk) -> AIMessageChunk:
-    content = ""
+    content: str | list[ContentBlock] = ""
     tool_call_chunks: list[ToolCallChunk] = []
     response_metadata: dict[str, Any] = {}
     usage: UsageMetadata | None = None
@@ -395,7 +479,10 @@ def _from_openai_chunk(chunk: ChatCompletionChunk) -> AIMessageChunk:
     if chunk.choices:
         choice = chunk.choices[0]
         delta = choice.delta
-        if delta.content:
+        reasoning = getattr(delta, "reasoning_content", None)
+        if reasoning:  # 推理增量：以 reasoning 块下发，merge_chunks 负责聚合后回传
+            content = [{"type": "reasoning", "reasoning": reasoning}]
+        elif delta.content:
             content = delta.content
         for tc in delta.tool_calls or []:
             part: ToolCallChunk = {"type": "tool_call_chunk", "index": tc.index}

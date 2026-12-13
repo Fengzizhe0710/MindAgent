@@ -145,6 +145,65 @@ class TestMergeChunks:
         assert merged.invalid_tool_calls[0]["error"].startswith("参数 JSON 解析失败")
 
 
+class TestReasoningEcho:
+    """thinking 模型要求把 reasoning_content 原样回传，否则带工具的第二轮会 400。"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_flag(self):
+        adapter._ECHO_EMPTY_REASONING = False
+        yield
+        adapter._ECHO_EMPTY_REASONING = False
+
+    def test_completion_keeps_reasoning_block(self):
+        msg = SimpleNamespace(content="answer", refusal=None, tool_calls=[], reasoning_content="think first")
+        res = SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None, model="m")
+        ai = adapter._from_openai_completion(res)
+        assert [b["type"] for b in ai.content_blocks] == ["reasoning", "text"]
+        assert ai.content_blocks[0]["reasoning"] == "think first"
+        assert ai.text == "answer"
+
+    def test_reasoning_is_echoed_back(self):
+        ai = AIMessage(content=[{"type": "reasoning", "reasoning": "hmm"}, {"type": "text", "text": "ok"}])
+        out = adapter.to_openai_messages([ai])[0]
+        assert out["reasoning_content"] == "hmm"
+        assert out["content"] == "ok"
+
+    def test_missing_reasoning_echoed_when_flag_on(self):
+        adapter._ECHO_EMPTY_REASONING = True
+        out = adapter.to_openai_messages([AIMessage(content="no reasoning")])[0]
+        assert out["reasoning_content"] == ""
+
+    def test_missing_reasoning_omitted_by_default(self):
+        out = adapter.to_openai_messages([AIMessage(content="no reasoning")])[0]
+        assert "reasoning_content" not in out
+
+    def test_merge_chunks_keeps_reasoning(self):
+        from src.message import AIMessageChunk
+
+        chunks = [
+            AIMessageChunk(content=[{"type": "reasoning", "reasoning": "step1 "}]),
+            AIMessageChunk(content=[{"type": "reasoning", "reasoning": "step2"}]),
+            AIMessageChunk(content="final"),
+        ]
+        merged = adapter.merge_chunks(chunks)
+        assert merged.content_blocks[0] == {"type": "reasoning", "reasoning": "step1 step2"}
+        assert merged.text == "final"
+
+    def test_reasoning_error_detected(self):
+        assert adapter._is_reasoning_echo_error(Exception("The `reasoning_content` in the thinking mode must be passed back"))
+        assert not adapter._is_reasoning_echo_error(Exception("rate limited"))
+
+    def test_recover_rebuilds_params(self):
+        err = Exception("The `reasoning_content` in the thinking mode must be passed back to the API")
+        params = adapter._recover_reasoning_echo(err, [AIMessage(content="x")], None, None, 16, None)
+        assert params is not None
+        assert params["messages"][0]["reasoning_content"] == ""
+        assert adapter._ECHO_EMPTY_REASONING is True
+
+    def test_recover_skipped_for_other_errors(self):
+        assert adapter._recover_reasoning_echo(Exception("boom"), [AIMessage("x")], None, None, 16, None) is None
+
+
 class TestProviderError:
     def test_network_error_retryable(self):
         err = adapter._to_provider_error(ConnectionError("reset"))

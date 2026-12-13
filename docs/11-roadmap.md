@@ -5,7 +5,7 @@
 
 ## 0. 已具备的基本盘
 
-ReAct 循环、双协议（OpenAI/Anthropic）、结构化工具、上下文压缩（snip/microcompact/全量）、文件记忆、会话持久化与分叉、评审式权限、子 Agent 并行、技能系统、MCP、OS/Docker 沙箱、写前预览、三重预算、deferred 工具、fetch_url、301 个确定性测试。骨架是齐的——**差距集中在"长任务可靠性、可扩展性、生产工程"三条线上**。
+ReAct 循环、双协议（OpenAI/Anthropic）、结构化工具、上下文压缩（snip/microcompact/全量）、文件记忆、会话持久化与分叉、评审式权限、子 Agent 并行、技能系统、MCP、srt/Docker 沙箱、写前预览、三重预算、deferred 工具、fetch_url、333 个确定性测试。骨架是齐的——**差距集中在"长任务可靠性、可扩展性、生产工程"三条线上**。
 
 ## A. 任务编排与长任务可靠性（最大差距）
 
@@ -51,7 +51,7 @@ ReAct 循环、双协议（OpenAI/Anthropic）、结构化工具、上下文压�
 
 ## D. 生产工程
 
-- **沙箱与权限联动**（P1）：OS/Docker 沙箱已落地，但权限没跟着变——**沙箱内危险命令应降级放行、出沙箱才确认**（Claude Code 的 84% 提示减免收益）。改 `check_permission` 与沙箱配置的联动即可。
+- **沙箱与权限联动**（P1）：srt/Docker 沙箱已落地，但权限没跟着变——**沙箱内危险命令应降级放行、出沙箱才确认**（Claude Code 的 84% 提示减免收益）。改 `check_permission` 与沙箱配置的联动即可。
 - **模型 fallback 链与成本治理**（P2）：主模型失败时的降级模型、按任务类型的模型路由（如分类器用小模型）。当前 `/cost` 统计已够用，fallback 是锦上添花。
 - **Git 工作流专用工具**（P2）：commit/PR/review 目前全靠 `run_shell` 自然语言驱动，够用；专用工具可后置。
 

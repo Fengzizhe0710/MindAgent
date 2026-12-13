@@ -56,6 +56,7 @@ MAX_TURNS = _env("MIND_MAX_TURNS", 0)  # 单次任务轮次预算：0 = 不限�
 TURN_TIMEOUT = _env("MIND_TURN_TIMEOUT", 0)  # 单次任务墙钟上限（秒）：0 = 不限
 TOKEN_BUDGET = _env("MIND_TOKEN_BUDGET", 0)  # 单次任务累计输入 token 上限：0 = 不限
 MAX_RETRIES = _env("MIND_MAX_RETRIES", 3)  # 可重试 API 错误的最大自动重试次数
+ECHO_REASONING = _env("MIND_ECHO_REASONING", "auto")  # auto（收到 400 再补空串）/ always / never
 
 # ── 上下文与压缩 ─────────────────────────────────────────────
 # 模型上下文窗口（tokens）；未列出的模型默认 128K 保守兜底，
@@ -106,8 +107,21 @@ MAX_SESSIONS_PER_PROJECT = _env("MIND_MAX_SESSIONS_PER_PROJECT", 50)  # 每项�
 MAX_SESSION_AGE_DAYS = _env("MIND_MAX_SESSION_AGE_DAYS", 30)  # 会话最长保留天数
 
 # ── 沙箱执行 ─────────────────────────────────────────────────
-SANDBOX = _env("MIND_SANDBOX", "os")  # none（裸执行）/ os（seatbelt/bwrap）/ docker
+# srt = Anthropic Sandbox Runtime（macOS seatbelt / Linux bubblewrap + 代理级网络白名单）
+SANDBOX = _env("MIND_SANDBOX", "srt")  # srt / docker / none（os 为 srt 的旧别名）
 SANDBOX_IMAGE = _env("MIND_SANDBOX_IMAGE", "python:3.12-slim")
+SANDBOX_NETWORK = _env("MIND_SANDBOX_NETWORK", "allowlist")  # allowlist（域名白名单）/ off（全断网）
+SANDBOX_ALLOW_DOMAINS = _env(
+    "MIND_SANDBOX_ALLOW_DOMAINS",
+    "github.com,*.github.com,api.github.com,raw.githubusercontent.com,"
+    "pypi.org,*.pypi.org,files.pythonhosted.org,"
+    "registry.npmjs.org,*.npmjs.org,"
+    "crates.io,*.crates.io,proxy.golang.org,"
+    "huggingface.co,*.huggingface.co",
+)  # srt 不支持 "*"，这里写具体域名（子域用 *.example.com）
+SANDBOX_DENY_READ = _env(
+    "MIND_SANDBOX_DENY_READ", "~/.ssh,~/.aws,~/.gnupg,~/.config/gcloud"
+)  # 沙箱内 shell 禁止读的目录（逗号分隔；置空则放行全部）
 
 # ── 记忆系统 ─────────────────────────────────────────────────
 MEMORY_ROOT = _env("MIND_MEMORY_ROOT", os.path.join(os.path.expanduser("~"), ".mindagent", "memory"))

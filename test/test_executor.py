@@ -1,28 +1,32 @@
-"""执行后端：Local / seatbelt / bubblewrap / Docker 与 cwd 写白名单。"""
+"""执行后端：srt（Anthropic Sandbox Runtime）/ Docker / Local 与 cwd 写白名单。"""
 
+import json
 import os
 import platform
-import subprocess
+import shutil
 
 import pytest
 
 from src import config, tool
 from src.executor import (
-    BubblewrapExecutor,
     DockerExecutor,
+    ExecResult,
     LocalExecutor,
-    SeatbeltExecutor,
+    SrtExecutor,
     _writable_roots,
     get_executor,
 )
 
 
 @pytest.fixture(autouse=True)
-def _clear_warn():
+def _clear_state():
     from src import executor as ex
 
     ex._WARNED.clear()
+    ex._SETTINGS_FILES.clear()
     yield
+    ex._WARNED.clear()
+    ex._SETTINGS_FILES.clear()
 
 
 class TestLocal:
@@ -42,47 +46,109 @@ class TestLocal:
             LocalExecutor().run("sleep 5", timeout=0.2, cwd=str(cwd))
 
 
-@pytest.mark.skipif(platform.system() != "Darwin" or not os.path.exists("/usr/bin/sandbox-exec"), reason="macOS seatbelt only")
-class TestSeatbelt:
-    def test_run_inside_cwd_allowed(self, cwd):
-        out = SeatbeltExecutor().run("echo ok > result.txt && cat result.txt", timeout=10, cwd=str(cwd)).stdout
-        assert "ok" in out
-        assert (cwd / "result.txt").read_text().strip() == "ok"
+class TestSrtSettings:
+    def test_write_roots_include_cwd_memory_plans(self, cwd):
+        settings = SrtExecutor().settings(str(cwd))
+        allow = settings["filesystem"]["allowWrite"]
+        assert os.path.abspath(cwd) in allow
+        assert any("plans" in path for path in allow)
+        assert any("memory" in path for path in allow)
 
-    def test_write_outside_cwd_denied(self, cwd):
-        # 用 /etc（一定不在任何白名单），避免 HOME 恰好落在系统临时目录下被豁免
-        out = SeatbeltExecutor().run(
-            "echo bad > /etc/mindagent-should-not-exist.txt", timeout=10, cwd=str(cwd)
-        ).stdout
-        assert "[exit code:" in out  # seatbelt 拦截写入，sh 报错非零退出
-        assert not os.path.exists("/etc/mindagent-should-not-exist.txt")
+    def test_deny_read_expands_home(self, cwd):
+        settings = SrtExecutor().settings(str(cwd))
+        deny = settings["filesystem"]["denyRead"]
+        assert any(path.startswith(os.path.expanduser("~")) for path in deny)
+        assert not any("~" in path for path in deny)
 
-    def test_tmp_writable(self, cwd):
-        out = SeatbeltExecutor().run("echo tmp-ok > /tmp/mindagent-sandbox-test.txt && cat /tmp/mindagent-sandbox-test.txt", timeout=10, cwd=str(cwd)).stdout
-        assert "tmp-ok" in out
+    def test_network_allowlist_from_config(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_ALLOW_DOMAINS", "example.com,*.example.com")
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "allowlist")
+        settings = SrtExecutor().settings(str(cwd))
+        assert settings["network"]["allowedDomains"] == ["example.com", "*.example.com"]
 
-    def test_profile_contains_roots(self, cwd):
-        profile = SeatbeltExecutor()._profile(str(cwd))
-        assert "(deny default)" in profile
-        assert f'(subpath "{os.path.abspath(cwd)}")' in profile
+    def test_network_off_empties_allowlist(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "off")
+        assert SrtExecutor().settings(str(cwd))["network"]["allowedDomains"] == []
 
+    def test_wildcard_star_rejected(self, cwd, monkeypatch):
+        # srt 明确拒绝 "*" 这类过宽模式：过滤掉并告警，绝不把非法配置写进文件
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "allowlist")
+        monkeypatch.setattr(config, "SANDBOX_ALLOW_DOMAINS", "*,example.com")
+        from src.executor import _WARNED
 
-class TestBubblewrapCommand:
+        assert SrtExecutor().settings(str(cwd))["network"]["allowedDomains"] == ["example.com"]
+        assert "network" in _WARNED
+
+    def test_settings_file_is_valid_json_and_private(self, cwd):
+        path = SrtExecutor()._settings_path(str(cwd))
+        assert os.path.exists(path)
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        for key in ("network", "filesystem"):
+            assert key in payload
+        assert {"denyRead", "allowWrite", "denyWrite"} <= set(payload["filesystem"])
+        assert oct(os.stat(path).st_mode)[-3:] == "600"
+
+    def test_settings_file_reused_for_same_roots(self, cwd):
+        executor = SrtExecutor()
+        assert executor._settings_path(str(cwd)) == executor._settings_path(str(cwd))
+
     def test_argv_construction(self, cwd, monkeypatch):
         captured = {}
 
         def fake_run(argv, **kw):
             captured["argv"] = argv
-            from src.executor import ExecResult
-
             return ExecResult(stdout="ok", returncode=0)
 
         monkeypatch.setattr("src.executor._subprocess_run", fake_run)
-        BubblewrapExecutor().run("echo hi", timeout=10, cwd=str(cwd))
+        SrtExecutor().run("echo hi", timeout=10, cwd=str(cwd))
         argv = captured["argv"]
-        assert argv[:2] == ["bwrap", "--ro-bind"]
-        assert ["--bind", os.path.abspath(cwd), os.path.abspath(cwd)] == argv[argv.index("--bind") : argv.index("--bind") + 3]
-        assert argv[-3:] == ["sh", "-c", "echo hi"]
+        assert argv[0] == "srt"
+        assert argv[1] == "--settings"
+        assert argv[2].endswith("settings.json")
+        assert argv[3:] == ["-c", "echo hi"]
+
+
+@pytest.mark.skipif(not shutil.which("srt"), reason="需要 srt（npm i -g @anthropic-ai/sandbox-runtime）")
+class TestSrtLive:
+    """真实 srt 集成：写白名单、读黑名单、网络默认拒绝。"""
+
+    def test_run_inside_cwd_allowed(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "off")
+        out = SrtExecutor().run(
+            "echo ok > result.txt && cat result.txt", timeout=20, cwd=str(cwd)
+        ).stdout
+        assert "ok" in out
+        assert (cwd / "result.txt").read_text().strip() == "ok"
+
+    def test_write_outside_cwd_denied(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "off")
+        # 用 /etc（一定不在任何白名单），避免 HOME 在测试里被重定向到临时目录后恰好被豁免
+        target = "/etc/mindagent-srt-should-not-exist.txt"
+        out = SrtExecutor().run(f"echo bad > {target}", timeout=20, cwd=str(cwd)).stdout
+        assert "[exit code:" in out  # srt 拦截写入，sh 报错非零退出
+        assert not os.path.exists(target)
+
+    def test_deny_read_blocks_credentials(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "off")
+        home = os.path.expanduser("~")
+        secret_dir = os.path.join(home, ".ssh")
+        os.makedirs(secret_dir, exist_ok=True)
+        secret = os.path.join(secret_dir, "mindagent-probe-key")
+        with open(secret, "w", encoding="utf-8") as f:
+            f.write("SECRET")
+        try:
+            out = SrtExecutor().run(f"cat {secret}", timeout=20, cwd=str(cwd)).stdout
+            assert "SECRET" not in out
+            assert "Operation not permitted" in out or "exit code" in out
+        finally:
+            os.remove(secret)
+
+    def test_tmp_writable(self, cwd, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX_NETWORK", "off")
+        target = "/tmp/mindagent-srt-test.txt"
+        out = SrtExecutor().run(f"echo tmp-ok > {target} && cat {target}", timeout=20, cwd=str(cwd)).stdout
+        assert "tmp-ok" in out
 
 
 class TestDockerCommand:
@@ -91,8 +157,6 @@ class TestDockerCommand:
 
         def fake_run(argv, **kw):
             captured["argv"] = argv
-            from src.executor import ExecResult
-
             return ExecResult(stdout="ok", returncode=0)
 
         monkeypatch.setattr("src.executor._subprocess_run", fake_run)
@@ -114,33 +178,37 @@ class TestGetExecutor:
         monkeypatch.setattr(config, "SANDBOX", "none")
         assert isinstance(get_executor(), LocalExecutor)
 
-    def test_windows_degrades_with_warning(self, monkeypatch):
-        monkeypatch.setattr(config, "SANDBOX", "os")
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
+    def test_srt_missing_degrades_with_warning(self, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX", "srt")
+        monkeypatch.setattr("src.executor.shutil.which", lambda name: None)
         assert isinstance(get_executor(), LocalExecutor)
         from src.executor import _WARNED
 
-        assert "os" in _WARNED
+        assert "srt" in _WARNED
 
-    def test_macos_seatbelt(self, monkeypatch):
-        if platform.system() != "Darwin":
-            pytest.skip("macOS only")
+    def test_legacy_os_mode_maps_to_srt(self, monkeypatch):
         monkeypatch.setattr(config, "SANDBOX", "os")
-        assert isinstance(get_executor(), SeatbeltExecutor)
+        monkeypatch.setattr("src.executor.shutil.which", lambda name: "/opt/homebrew/bin/srt")
+        assert isinstance(get_executor(), SrtExecutor)
+
+    def test_srt_selected_when_available(self, monkeypatch):
+        monkeypatch.setattr(config, "SANDBOX", "srt")
+        monkeypatch.setattr("src.executor.shutil.which", lambda name: "/opt/homebrew/bin/srt")
+        assert isinstance(get_executor(), SrtExecutor)
 
 
 class TestWriteAllowlist:
     def test_write_outside_cwd_denied(self, cwd, monkeypatch):
-        monkeypatch.setattr(config, "SANDBOX", "os")
+        monkeypatch.setattr(config, "SANDBOX", "srt")
         with pytest.raises(ValueError, match="outside sandbox"):
             tool._check_write_allowed("/etc/mindagent-outside.txt")
 
     def test_write_inside_cwd_allowed(self, cwd, monkeypatch):
-        monkeypatch.setattr(config, "SANDBOX", "os")
+        monkeypatch.setattr(config, "SANDBOX", "srt")
         tool._check_write_allowed(str(cwd / "ok.txt"))
 
     def test_tmp_allowed(self, monkeypatch):
-        monkeypatch.setattr(config, "SANDBOX", "os")
+        monkeypatch.setattr(config, "SANDBOX", "srt")
         tool._check_write_allowed("/tmp/mindagent-ok.txt")
 
     def test_none_mode_unrestricted(self, cwd, monkeypatch):
@@ -150,11 +218,11 @@ class TestWriteAllowlist:
     def test_memory_dir_allowed(self, cwd, monkeypatch):
         from src import memory
 
-        monkeypatch.setattr(config, "SANDBOX", "os")
+        monkeypatch.setattr(config, "SANDBOX", "srt")
         tool._check_write_allowed(os.path.join(memory.memory_dir(str(cwd)), "note.md"))
 
     def test_write_file_enforced_end_to_end(self, cwd, monkeypatch):
-        monkeypatch.setattr(config, "SANDBOX", "os")
+        monkeypatch.setattr(config, "SANDBOX", "srt")
         outside = "/etc/mindagent-e2e.txt"
         with pytest.raises(ValueError, match="outside sandbox"):
             tool._write_file({"file_path": outside, "content": "x"})
@@ -176,3 +244,12 @@ class TestWritableRoots:
         roots = _writable_roots(str(cwd))
         assert os.path.abspath(cwd) in roots
         assert any("plans" in r for r in roots)
+
+    def test_no_duplicates(self, cwd):
+        roots = _writable_roots(str(cwd))
+        assert len(roots) == len(set(roots))
+
+    def test_darwin_adds_private_tmp(self, cwd):
+        if platform.system() != "Darwin":
+            pytest.skip("macOS only")
+        assert "/private/tmp" in _writable_roots(str(cwd))

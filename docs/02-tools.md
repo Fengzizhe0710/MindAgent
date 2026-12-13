@@ -81,14 +81,14 @@ raise RuntimeError(f"Command timed out after {timeout}s")
 | 后端 | 平台 | 隔离方式 |
 |---|---|---|
 | `LocalExecutor` | 全平台 | 裸执行（`MIND_SANDBOX=none` 或降级兜底） |
-| `SeatbeltExecutor` | macOS | `sandbox-exec`：默认只读，cwd/记忆/计划/临时目录可写，网络放行 |
-| `BubblewrapExecutor` | Linux | `bwrap`：根只读绑定，工作区可写覆盖，`/tmp` 独立 tmpfs |
+| `SrtExecutor` | macOS / Linux | Anthropic Sandbox Runtime（`srt`）：OS 级 seatbelt/bubblewrap 隔离 + 宿主机代理按域名白名单放行网络；默认全禁写，仅 cwd/记忆/计划/临时目录可写；凭证目录禁读 |
 | `DockerExecutor` | 有 docker 时 | `docker run --rm -v <cwd>:<cwd> -w <cwd> <image> sh -c <command>` |
 
-三个设计点：
+四个设计点：
 
 - **文件工具另有一层边界**：OS 沙箱只管子进程，`write_file/edit_file` 是进程内操作，所以配套 `_check_write_allowed`（cwd 写白名单：cwd/记忆/计划/临时目录可写，其余拒绝）——两层合起来才是完整隔离；
-- **诚实降级**：后端不可用（无 docker、Windows 无 OS 沙箱等价物、Linux 无 bwrap）回退 Local 并一次性警告，不假装有隔离；
+- **srt 的配置由代码生成**：每次执行把写白名单、`denyRead`（`~/.ssh` 等凭证目录）、`allowedDomains` 写成一份 settings JSON（0600，按内容哈希缓存）交给 `srt --settings <file> -c <command>`。srt 默认全禁网络且拒绝 `"*"` 这类过宽模式，所以网络必须写成显式域名白名单（`MIND_SANDBOX_ALLOW_DOMAINS`），`MIND_SANDBOX_NETWORK=off` 则完全断网；
+- **诚实降级**：后端不可用（没装 `srt`、无 docker）回退 Local 并一次性警告，不假装有隔离；
 - **可插拔的意义**：SWE-bench/Terminal-Bench 的评测 harness 就是换一种 executor（容器即后端），这也是 eval/ 落地的接口。
 
 ## 6. 写前 diff 预览：`preview_change`
