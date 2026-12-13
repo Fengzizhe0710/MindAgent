@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mindagent"
+version = "0.1.0"
+description = "从零手写的 coding agent：ReAct 循环 + 工具系统 + 上下文压缩 + 文件记忆"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.50",
+    "anthropic>=0.40",
+    "rich>=13.0",
+    "prompt_toolkit>=3.0",
+]
+
+[project.scripts]
+mindagent = "src.__main__:main"
+
+[tool.setuptools]
+packages = ["src"]
