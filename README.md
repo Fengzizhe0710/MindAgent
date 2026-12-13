@@ -206,4 +206,4 @@ MindAgent/
 
 ## 📄 License
 
-MIT
+本项目采用 [MIT License](LICENSE) 开源，欢迎 fork、改造与二次开发。
